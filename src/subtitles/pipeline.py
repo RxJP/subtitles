@@ -23,20 +23,23 @@ from .errors import (
     CheckpointError,
     MediaError,
     ModelLoadError,
+    SpeechDetectionError,
     SubtitleError,
     TranscriptionError,
     UnsupportedLanguageError,
     ValidationError,
 )
 from .languages import normalize_language, validate_language_pair
-from .media import extract_audio, wav_duration
+from .media import extract_audio, read_wav_float32, wav_duration
 from .pause import NeverPause, PauseSignal
 from .schema import CheckpointState, JobOptions, PipelineConfig, Segment, SourceFingerprint
+from .speech import detect_speech_regions
 from .srt import format_srt_timestamp, render_srt, render_transcript
 
 LogFn = Callable[[str], None]
 AudioExtractor = Callable[[Path, Path], None]
 ModelFactory = Callable[[str, str, str], Any]
+SpeechDetector = Callable[..., list[tuple[float, float]]]
 
 
 @dataclass(frozen=True)
@@ -82,6 +85,20 @@ def task_for_options(options: JobOptions) -> str:
     return "transcribe"
 
 
+def validate_vad_options(
+    vad_threshold: float,
+    vad_min_silence_ms: int,
+    vad_speech_pad_ms: int,
+) -> None:
+    """Validate VAD tuning values before any work starts."""
+    if not 0.0 <= vad_threshold <= 1.0:
+        raise ValidationError("VAD threshold must be between 0 and 1.")
+    if vad_min_silence_ms < 0:
+        raise ValidationError("VAD minimum silence duration must not be negative.")
+    if vad_speech_pad_ms < 0:
+        raise ValidationError("VAD speech padding must not be negative.")
+
+
 def _validate_config(config: PipelineConfig) -> tuple[PipelineConfig, Path, Path, Path, JobOptions]:
     output_language = normalize_language(config.output_language, name="output language")
     assert output_language is not None
@@ -98,6 +115,11 @@ def _validate_config(config: PipelineConfig) -> tuple[PipelineConfig, Path, Path
         raise ValidationError("beam_size must be at least 1.")
     if config.device not in {"cuda", "cpu", "auto"}:
         raise ValidationError("device must be one of: cuda, cpu, auto.")
+    validate_vad_options(
+        config.vad_threshold,
+        config.vad_min_silence_ms,
+        config.vad_speech_pad_ms,
+    )
 
     input_path = config.input_path.expanduser().resolve()
     if not input_path.exists():
@@ -139,6 +161,10 @@ def _validate_config(config: PipelineConfig) -> tuple[PipelineConfig, Path, Path
         input_language=input_language,
         output_language=output_language,
         beam_size=config.beam_size,
+        vad=config.vad,
+        vad_threshold=config.vad_threshold,
+        vad_min_silence_ms=config.vad_min_silence_ms,
+        vad_speech_pad_ms=config.vad_speech_pad_ms,
     )
     normalized = PipelineConfig(
         input_path=input_path,
@@ -149,6 +175,10 @@ def _validate_config(config: PipelineConfig) -> tuple[PipelineConfig, Path, Path
         device=config.device,
         compute_type=config.compute_type,
         beam_size=config.beam_size,
+        vad=options.vad,
+        vad_threshold=options.vad_threshold,
+        vad_min_silence_ms=options.vad_min_silence_ms,
+        vad_speech_pad_ms=options.vad_speech_pad_ms,
         work_dir=work_dir,
         transcript_path=transcript_path,
         fresh=config.fresh,
@@ -184,17 +214,20 @@ def run_pipeline(
     log: LogFn | None = None,
     model_factory: ModelFactory | None = None,
     audio_extractor: AudioExtractor | None = None,
+    speech_detector: SpeechDetector | None = None,
 ) -> PipelineResult:
     """Run (or resume) a subtitle job.
 
-    The pipeline extracts and caches 16 kHz mono audio, transcribes it in
-    segments, and atomically checkpoints after every saved segment. A pause
-    signal is honored between segments. Re-running with the same arguments
-    resumes from the last saved segment.
+    The pipeline extracts and caches 16 kHz mono audio, optionally detects
+    speech with Silero VAD, transcribes it in segments, and atomically
+    checkpoints after every saved segment. A pause signal is honored between
+    segments. Re-running with the same arguments resumes from the last saved
+    segment.
     """
     pause = pause or NeverPause()
     log = log or _noop_log
     extractor = audio_extractor or extract_audio
+    detector = speech_detector or detect_speech_regions
 
     normalized, input_path, output_path, transcript_path, options = _validate_config(config)
     work_dir = normalized.work_dir
@@ -283,6 +316,71 @@ def run_pipeline(
         save_checkpoint(state, work_dir)
         return _finalize(state, output_path, transcript_path, work_dir, resumed=resumed, log=log)
 
+    # ---------------------------------------------------------- speech detection
+    # Fresh runs let faster-whisper apply Silero VAD to the whole audio.
+    # Resumes cannot use ``vad_filter`` together with ``clip_timestamps``, so
+    # they transcribe only the remaining audio slice and let VAD filter that.
+    vad_parameters: dict[str, Any] | None = None
+    audio_input: Any = str(audio_path)
+    audio_time_offset = 0.0
+    if options.vad:
+        vad_parameters = {
+            "threshold": options.vad_threshold,
+            "min_silence_duration_ms": options.vad_min_silence_ms,
+            "speech_pad_ms": options.vad_speech_pad_ms,
+        }
+        if resume_from > 0:
+            try:
+                regions = detector(
+                    audio_path,
+                    start=resume_from,
+                    end=state.audio_duration,
+                    threshold=options.vad_threshold,
+                    min_silence_ms=options.vad_min_silence_ms,
+                    speech_pad_ms=options.vad_speech_pad_ms,
+                )
+            except SubtitleError:
+                raise
+            except Exception as exc:
+                raise SpeechDetectionError(
+                    f"Voice activity detection failed: {exc}\n"
+                    "Completed segments are saved; rerun the same command to resume."
+                ) from exc
+
+            regions = sorted(
+                (max(resume_from, float(start)), min(state.audio_duration, float(end)))
+                for start, end in regions
+            )
+            regions = [(start, end) for start, end in regions if end > start]
+            if not regions:
+                log("No speech was detected after the last saved segment; finishing.")
+                state.complete = True
+                save_checkpoint(state, work_dir)
+                return _finalize(
+                    state, output_path, transcript_path, work_dir, resumed=resumed, log=log
+                )
+
+            speech_seconds = sum(end - start for start, end in regions)
+            available = max(0.0, state.audio_duration - resume_from)
+            log(
+                f"Voice activity detection: {speech_seconds:.1f}s of speech kept, "
+                f"{max(0.0, available - speech_seconds):.1f}s of silence skipped."
+            )
+            audio_input = read_wav_float32(audio_path, start=resume_from)
+            audio_time_offset = resume_from
+
+            if pause.requested:
+                save_checkpoint(state, work_dir)
+                return PipelineResult(
+                    output_path=output_path,
+                    transcript_path=transcript_path,
+                    work_dir=work_dir,
+                    state=state,
+                    completed=False,
+                    paused=True,
+                    resumed=resumed,
+                )
+
     # -------------------------------------------------------------------- model
     log(f"Loading Whisper model '{options.model}' on {device} ({compute_type})...")
     factory = model_factory or _default_model_factory
@@ -312,19 +410,36 @@ def run_pipeline(
         "beam_size": options.beam_size,
         "log_progress": False,
     }
-    if resume_from > 0:
+    if options.vad:
+        transcribe_kwargs["vad_filter"] = True
+        transcribe_kwargs["vad_parameters"] = vad_parameters
+    elif resume_from > 0:
         # Process only the audio after the last saved segment. faster-whisper
-        # accepts flat [start, end, start, end, ...] clip boundaries, and the
-        # last end defaults to the end of the file.
+        # accepts flat [start, end, start, end, ...] clip boundaries.
         transcribe_kwargs["clip_timestamps"] = [resume_from, state.audio_duration]
 
     try:
-        raw_segments, info = model.transcribe(str(audio_path), **transcribe_kwargs)
+        raw_segments, info = model.transcribe(audio_input, **transcribe_kwargs)
     except Exception as exc:
         raise TranscriptionError(
             f"Transcription could not start: {exc}\n"
             "Completed segments are saved; rerun the same command to resume."
         ) from exc
+
+    if options.vad and resume_from == 0:
+        duration_after_vad = getattr(info, "duration_after_vad", None)
+        if duration_after_vad is not None:
+            speech_seconds = max(0.0, min(float(duration_after_vad), state.audio_duration))
+            log(
+                f"Voice activity detection: {speech_seconds:.1f}s of speech kept, "
+                f"{max(0.0, state.audio_duration - speech_seconds):.1f}s of silence skipped."
+            )
+            if speech_seconds <= 0:
+                state.complete = True
+                save_checkpoint(state, work_dir)
+                return _finalize(
+                    state, output_path, transcript_path, work_dir, resumed=resumed, log=log
+                )
 
     detected_language = getattr(info, "language", None)
     language_probability = getattr(info, "language_probability", None)
@@ -402,13 +517,21 @@ def run_pipeline(
             text = " ".join(str(getattr(raw_segment, "text", "") or "").split())
             if not text:
                 continue
-            start = max(0.0, float(raw_segment.start))
-            end = max(start, float(raw_segment.end))
+            start = max(0.0, float(raw_segment.start) + audio_time_offset)
+            end = max(start, float(raw_segment.end) + audio_time_offset)
             if resume_from > 0:
-                # ``clip_timestamps`` starts decoding at resume_from; guard
-                # against any sub-frame rounding that would overlap older cues.
+                # Decoding starts at resume_from (either via a sliced audio
+                # array or ``clip_timestamps``); guard against sub-frame
+                # rounding that would overlap older cues.
                 start = max(start, resume_from)
                 end = max(start, end)
+            if start >= state.audio_duration:
+                # Whisper can hallucinate extra cues past the end of the audio
+                # when the file stops abruptly. They cannot be displayed.
+                continue
+            end = min(end, state.audio_duration)
+            if end <= start:
+                continue
 
             segment = Segment(start=round(start, 3), end=round(end, 3), text=text)
             state.segments.append(segment)
@@ -469,6 +592,8 @@ def _finalize(
         ) from exc
 
     clear_checkpoint_artifacts(work_dir)
+    if not state.segments:
+        log("Warning: No speech was detected; the SRT and transcript contain no segments.")
     log(f"Finished: {len(state.segments)} subtitle segment(s).")
     return PipelineResult(
         output_path=output_path,

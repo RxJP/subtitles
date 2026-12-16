@@ -8,6 +8,8 @@ import subprocess
 import wave
 from pathlib import Path
 
+import numpy as np
+
 from .errors import MediaError
 
 
@@ -83,3 +85,41 @@ def wav_duration(wav_path: Path) -> float:
     if rate <= 0:
         raise MediaError(f"Extracted audio '{wav_path}' has an invalid sample rate.")
     return frames / rate
+
+
+def read_wav_float32(
+    wav_path: Path,
+    *,
+    start: float = 0.0,
+    end: float | None = None,
+) -> np.ndarray:
+    """Read a 16 kHz mono 16-bit PCM WAV as float32 samples in [-1, 1].
+
+    Only the ``[start, end)`` interval in seconds is read; ``end`` defaults to
+    the end of the file. An empty or out-of-range interval returns an empty
+    array.
+    """
+    try:
+        with wave.open(str(wav_path), "rb") as wav_file:
+            channels = wav_file.getnchannels()
+            sample_width = wav_file.getsampwidth()
+            rate = wav_file.getframerate()
+            total_frames = wav_file.getnframes()
+            if channels != 1 or sample_width != 2 or rate != 16000:
+                raise MediaError(
+                    f"Extracted audio '{wav_path}' is not 16 kHz mono 16-bit PCM "
+                    f"(got {rate} Hz, {channels} channel(s), {sample_width * 8}-bit)."
+                )
+            first_frame = max(0, min(total_frames, round(start * rate)))
+            last_frame = (
+                total_frames
+                if end is None
+                else max(first_frame, min(total_frames, round(end * rate)))
+            )
+            wav_file.setpos(first_frame)
+            frames = wav_file.readframes(last_frame - first_frame)
+    except MediaError:
+        raise
+    except (OSError, EOFError, wave.Error) as exc:
+        raise MediaError(f"Could not read extracted audio '{wav_path}': {exc}") from exc
+    return np.frombuffer(frames, dtype="<i2").astype(np.float32) / 32768.0

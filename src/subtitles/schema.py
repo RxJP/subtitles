@@ -6,7 +6,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-CHECKPOINT_VERSION = 1
+CHECKPOINT_VERSION = 2
 
 
 @dataclass(frozen=True)
@@ -66,6 +66,10 @@ class JobOptions:
     input_language: str | None = None
     output_language: str = "en"
     beam_size: int = 5
+    vad: bool = True
+    vad_threshold: float = 0.5
+    vad_min_silence_ms: int = 2000
+    vad_speech_pad_ms: int = 400
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -73,6 +77,10 @@ class JobOptions:
             "input_language": self.input_language,
             "output_language": self.output_language,
             "beam_size": self.beam_size,
+            "vad": self.vad,
+            "vad_threshold": self.vad_threshold,
+            "vad_min_silence_ms": self.vad_min_silence_ms,
+            "vad_speech_pad_ms": self.vad_speech_pad_ms,
         }
 
     @classmethod
@@ -87,6 +95,10 @@ class JobOptions:
             input_language=input_language,
             output_language=str(data["output_language"]),
             beam_size=int(data.get("beam_size", 5)),
+            vad=bool(data.get("vad", True)),
+            vad_threshold=float(data.get("vad_threshold", 0.5)),
+            vad_min_silence_ms=int(data.get("vad_min_silence_ms", 2000)),
+            vad_speech_pad_ms=int(data.get("vad_speech_pad_ms", 400)),
         )
 
 
@@ -166,6 +178,10 @@ class PipelineConfig:
     device: str = "cuda"
     compute_type: str | None = None
     beam_size: int = 5
+    vad: bool = True
+    vad_threshold: float = 0.5
+    vad_min_silence_ms: int = 2000
+    vad_speech_pad_ms: int = 400
     work_dir: Path | None = None
     transcript_path: Path | None = None
     fresh: bool = False

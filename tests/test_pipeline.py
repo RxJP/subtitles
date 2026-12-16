@@ -9,6 +9,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
+import numpy as np
 import pytest
 
 from subtitles.checkpoint import (
@@ -18,6 +19,7 @@ from subtitles.checkpoint import (
     save_checkpoint,
 )
 from subtitles.errors import (
+    SpeechDetectionError,
     SubtitleError,
     TranscriptionError,
     UnsupportedLanguageError,
@@ -59,6 +61,8 @@ class FakeModel:
         pause: ManualPause | None = None,
         pause_after_yield: int | None = None,
         error_after_yield: int | None = None,
+        duration_after_vad: float | None = None,
+        audio_start: float = 0.0,
     ) -> None:
         self.segments = segments
         self.language = language
@@ -66,21 +70,35 @@ class FakeModel:
         self.pause = pause
         self.pause_after_yield = pause_after_yield
         self.error_after_yield = error_after_yield
+        self.duration_after_vad = duration_after_vad
+        self.audio_start = audio_start
         self.calls: list[dict[str, Any]] = []
 
-    def transcribe(self, audio: str, **kwargs: Any):
+    def transcribe(self, audio: Any, **kwargs: Any):
         self.calls.append({"audio": audio, **kwargs})
         detected = kwargs.get("language") or self.language
-        clip_start = 0.0
+        sliced = not isinstance(audio, str)
         clip = kwargs.get("clip_timestamps")
         if clip:
-            clip_start = float(clip[0])
-        remaining = [seg for seg in self.segments if seg.start >= clip_start - 1e-6]
-        info = SimpleNamespace(language=detected, language_probability=self.probability)
+            ranges = [(float(clip[i]), float(clip[i + 1])) for i in range(0, len(clip) - 1, 2)]
+            remaining = [
+                seg
+                for seg in self.segments
+                if any(start - 1e-6 <= seg.start < end for start, end in ranges)
+            ]
+        elif sliced:
+            remaining = [seg for seg in self.segments if seg.start >= self.audio_start - 1e-6]
+        else:
+            remaining = list(self.segments)
+        info_values = {"language": detected, "language_probability": self.probability}
+        if self.duration_after_vad is not None:
+            info_values["duration_after_vad"] = self.duration_after_vad
+        info = SimpleNamespace(**info_values)
+        offset = self.audio_start if sliced else 0.0
 
         def generator():
             for index, seg in enumerate(remaining):
-                yield SimpleNamespace(start=seg.start, end=seg.end, text=seg.text)
+                yield SimpleNamespace(start=seg.start - offset, end=seg.end - offset, text=seg.text)
                 if self.pause_after_yield == index and self.pause is not None:
                     self.pause.request_pause()
                 if self.error_after_yield == index:
@@ -123,6 +141,30 @@ class UnusedFactory:
         raise AssertionError("model should not have been loaded")
 
 
+class FakeSpeechDetector:
+    def __init__(
+        self,
+        regions: list[tuple[float, float]],
+        *,
+        error: BaseException | None = None,
+    ) -> None:
+        self.regions = regions
+        self.error = error
+        self.calls: list[dict[str, Any]] = []
+
+    def __call__(self, audio_path: Path, **kwargs: Any) -> list[tuple[float, float]]:
+        self.calls.append({"audio": audio_path, **kwargs})
+        if self.error is not None:
+            raise self.error
+        start = float(kwargs["start"])
+        end = float(kwargs["end"])
+        return [
+            (max(start, region_start), min(end, region_end))
+            for region_start, region_end in self.regions
+            if min(end, region_end) > max(start, region_start)
+        ]
+
+
 def write_silence(path: Path, duration: float) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with wave.open(str(path), "wb") as wav_file:
@@ -158,6 +200,11 @@ def make_config(media: SimpleNamespace, **overrides: Any) -> PipelineConfig:
         "device": "cuda",
         "compute_type": None,
         "beam_size": 5,
+        # Most tests exercise the legacy no-VAD path; VAD-specific tests opt in.
+        "vad": False,
+        "vad_threshold": 0.5,
+        "vad_min_silence_ms": 2000,
+        "vad_speech_pad_ms": 400,
     }
     values.update(overrides)
     return PipelineConfig(**values)
@@ -576,7 +623,7 @@ def test_completed_checkpoint_finalizes_without_model(media: SimpleNamespace) ->
     source = SourceFingerprint.from_path(media.input)
     state = CheckpointState(
         source=source,
-        options=JobOptions(model="large-v3", input_language=None, output_language="en"),
+        options=JobOptions(model="large-v3", input_language=None, output_language="en", vad=False),
         audio_duration=10.0,
         language="es",
         language_probability=0.95,
@@ -606,6 +653,26 @@ def test_completed_checkpoint_finalizes_without_model(media: SimpleNamespace) ->
     assert any("completed checkpoint" in line for line in logs)
 
 
+def test_segments_outside_audio_are_clamped_or_dropped(media: SimpleNamespace) -> None:
+    segments = [
+        FakeSegment(0.0, 9.5, "kept"),
+        FakeSegment(9.5, 12.0, "clamped"),
+        FakeSegment(10.0, 12.0, "starts at the end"),
+        FakeSegment(11.0, 13.0, "past the end"),
+    ]
+    result = run_pipeline(
+        make_config(media, input_language="en"),
+        model_factory=FakeFactory(FakeModel(segments, language="en")),
+        audio_extractor=FakeExtractor(duration=10.0),
+    )
+    assert result.completed
+    assert [seg.text for seg in result.state.segments] == ["kept", "clamped"]
+    assert result.state.segments[-1].end == 10.0
+    srt = media.output.read_text(encoding="utf-8")
+    assert "starts at the end" not in srt
+    assert "past the end" not in srt
+
+
 def test_empty_audio_finishes_without_loading_model(media: SimpleNamespace) -> None:
     factory = UnusedFactory()
     result = run_pipeline(
@@ -618,7 +685,233 @@ def test_empty_audio_finishes_without_loading_model(media: SimpleNamespace) -> N
     assert media.output.read_text(encoding="utf-8") == ""
     transcript = json.loads(result.transcript_path.read_text(encoding="utf-8"))
     assert transcript["segments"] == []
+
+
+def test_vad_fresh_run_uses_faster_whisper_vad(media: SimpleNamespace) -> None:
+    segments = [
+        FakeSegment(0.0, 2.0, "first"),
+        FakeSegment(7.0, 8.0, "second"),
+    ]
+    model = FakeModel(segments, language="en", duration_after_vad=8.0)
+    detector = FakeSpeechDetector([(0.0, 4.0), (6.0, 10.0)])
+    logs: list[str] = []
+
+    result = run_pipeline(
+        make_config(media, input_language="en", vad=True),
+        log=logs.append,
+        model_factory=FakeFactory(model),
+        audio_extractor=FakeExtractor(duration=10.0),
+        speech_detector=detector,
+    )
+
+    assert result.completed
+    # Fresh runs delegate VAD to faster-whisper instead of pre-detecting.
+    assert detector.calls == []
+
+    call = first_call(model)
+    assert call["audio"].endswith(AUDIO_FILENAME)
+    assert call["vad_filter"] is True
+    assert call["vad_parameters"] == {
+        "threshold": 0.5,
+        "min_silence_duration_ms": 2000,
+        "speech_pad_ms": 400,
+    }
+    assert "clip_timestamps" not in call
+    srt = media.output.read_text(encoding="utf-8")
+    assert "first" in srt
+    assert "second" in srt
+    assert any(
+        "Voice activity detection: 8.0s of speech kept, 2.0s of silence skipped." in line
+        for line in logs
+    )
+
+
+def test_vad_no_speech_writes_empty_outputs_with_warning(media: SimpleNamespace) -> None:
+    model = FakeModel([], language="en", duration_after_vad=0.0)
+    factory = FakeFactory(model)
+    logs: list[str] = []
+
+    result = run_pipeline(
+        make_config(media, input_language="en", vad=True),
+        log=logs.append,
+        model_factory=factory,
+        audio_extractor=FakeExtractor(duration=10.0),
+    )
+
+    assert len(factory.calls) == 1
+    assert result.completed
+    assert media.output.read_text(encoding="utf-8") == ""
+    transcript = json.loads(result.transcript_path.read_text(encoding="utf-8"))
+    assert transcript["segments"] == []
+    assert any("No speech was detected" in line for line in logs)
     assert not result.work_dir.exists()
+
+
+def test_vad_resume_detects_speech_after_saved_segment(media: SimpleNamespace) -> None:
+    pause = ManualPause()
+    first_model = FakeModel(
+        SEGMENTS,
+        language="es",
+        pause=pause,
+        pause_after_yield=1,
+    )
+    first_detector = FakeSpeechDetector([(0.0, 10.0)])
+    first = run_pipeline(
+        make_config(media, vad=True),
+        pause=pause,
+        model_factory=FakeFactory(first_model),
+        audio_extractor=FakeExtractor(),
+        speech_detector=first_detector,
+    )
+    assert first.paused is True
+    assert first_detector.calls == []
+
+    second_detector = FakeSpeechDetector([(5.0, 10.0)])
+    second_model = FakeModel(SEGMENTS, language="es", audio_start=5.0)
+    second = run_pipeline(
+        make_config(media, vad=True),
+        pause=NeverPause(),
+        model_factory=FakeFactory(second_model),
+        audio_extractor=FakeExtractor(),
+        speech_detector=second_detector,
+    )
+
+    assert second.completed is True
+    assert second.resumed is True
+    assert second_detector.calls[0]["start"] == 5.0
+    assert second_detector.calls[0]["end"] == 10.0
+    assert second_detector.calls[0]["threshold"] == 0.5
+    assert second_detector.calls[0]["min_silence_ms"] == 2000
+    assert second_detector.calls[0]["speech_pad_ms"] == 400
+
+    call = first_call(second_model)
+    assert isinstance(call["audio"], np.ndarray)
+    assert call["vad_filter"] is True
+    assert call["vad_parameters"] == {
+        "threshold": 0.5,
+        "min_silence_duration_ms": 2000,
+        "speech_pad_ms": 400,
+    }
+    assert "clip_timestamps" not in call
+    assert [seg.text for seg in second.state.segments] == [s.text for s in SEGMENTS]
+    assert [(seg.start, seg.end) for seg in second.state.segments] == [
+        (s.start, s.end) for s in SEGMENTS
+    ]
+
+
+def test_vad_resume_without_remaining_speech_finishes_without_model(
+    media: SimpleNamespace,
+) -> None:
+    pause = ManualPause()
+    first_detector = FakeSpeechDetector([(0.0, 10.0)])
+    first = run_pipeline(
+        make_config(media, vad=True),
+        pause=pause,
+        model_factory=FakeFactory(
+            FakeModel(SEGMENTS, language="es", pause=pause, pause_after_yield=1)
+        ),
+        audio_extractor=FakeExtractor(),
+        speech_detector=first_detector,
+    )
+    assert first.paused is True
+    assert first_detector.calls == []
+
+    detector = FakeSpeechDetector([])
+    factory = UnusedFactory()
+    logs: list[str] = []
+    second = run_pipeline(
+        make_config(media, vad=True),
+        log=logs.append,
+        model_factory=factory,
+        audio_extractor=FakeExtractor(),
+        speech_detector=detector,
+    )
+
+    assert factory.calls == 0
+    assert second.completed is True
+    assert second.resumed is True
+    assert detector.calls[0]["start"] == 5.0
+    assert [seg.text for seg in second.state.segments] == ["Hola", "como estas"]
+    assert any("after the last saved segment" in line for line in logs)
+    assert not second.work_dir.exists()
+
+
+def test_vad_detector_failure_keeps_checkpoint(media: SimpleNamespace) -> None:
+    pause = ManualPause()
+    first = run_pipeline(
+        make_config(media, vad=True),
+        pause=pause,
+        model_factory=FakeFactory(
+            FakeModel(SEGMENTS, language="es", pause=pause, pause_after_yield=1)
+        ),
+        audio_extractor=FakeExtractor(),
+        speech_detector=FakeSpeechDetector([(0.0, 10.0)]),
+    )
+    assert first.paused is True
+
+    detector = FakeSpeechDetector([], error=RuntimeError("onnxruntime exploded"))
+    with pytest.raises(SpeechDetectionError, match="Voice activity detection failed"):
+        run_pipeline(
+            make_config(media, vad=True),
+            model_factory=UnusedFactory(),
+            audio_extractor=FakeExtractor(),
+            speech_detector=detector,
+        )
+
+    assert detector.calls[0]["start"] == 5.0
+    work_dir = media.output.parent / f"{media.output.name}.work"
+    assert (work_dir / AUDIO_FILENAME).exists()
+    assert (work_dir / CHECKPOINT_FILENAME).exists()
+    assert not media.output.exists()
+
+
+def test_changed_vad_options_invalidate_checkpoint(media: SimpleNamespace) -> None:
+    pause = ManualPause(requested=True)
+    run_pipeline(
+        make_config(media, vad=True, vad_threshold=0.5),
+        pause=pause,
+        model_factory=UnusedFactory(),
+        audio_extractor=FakeExtractor(),
+    )
+
+    model = FakeModel(SEGMENTS, language="es")
+    extractor = FakeExtractor()
+    detector = FakeSpeechDetector([(0.0, 10.0)])
+    logs: list[str] = []
+    result = run_pipeline(
+        make_config(media, vad=True, vad_threshold=0.7),
+        log=logs.append,
+        model_factory=FakeFactory(model),
+        audio_extractor=extractor,
+        speech_detector=detector,
+    )
+    assert result.completed
+    assert result.resumed is False
+    assert len(extractor.calls) == 1
+    assert detector.calls == []
+    assert first_call(model)["vad_parameters"]["threshold"] == 0.7
+    assert any("options changed" in line for line in logs)
+
+
+def test_invalid_vad_options_are_rejected(media: SimpleNamespace) -> None:
+    with pytest.raises(ValidationError, match="VAD threshold"):
+        run_pipeline(
+            make_config(media, vad_threshold=1.5),
+            model_factory=UnusedFactory(),
+            audio_extractor=FakeExtractor(),
+        )
+    with pytest.raises(ValidationError, match="minimum silence"):
+        run_pipeline(
+            make_config(media, vad_min_silence_ms=-1),
+            model_factory=UnusedFactory(),
+            audio_extractor=FakeExtractor(),
+        )
+    with pytest.raises(ValidationError, match="speech padding"):
+        run_pipeline(
+            make_config(media, vad_speech_pad_ms=-1),
+            model_factory=UnusedFactory(),
+            audio_extractor=FakeExtractor(),
+        )
 
 
 def test_model_load_error_is_wrapped(media: SimpleNamespace) -> None:

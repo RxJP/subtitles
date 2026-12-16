@@ -7,10 +7,11 @@ A simple, resumable subtitle generation pipeline in Python using
 Given a video or audio file, the pipeline:
 
 1. Extracts the first audio stream with FFmpeg to 16 kHz mono WAV.
-2. Transcribes (or translates, when targeting English) with Whisper `large-v3`
+2. Detects speech with Silero VAD and skips long silences (enabled by default).
+3. Transcribes (or translates, when targeting English) with Whisper `large-v3`
    on CUDA in `float16` by default.
-3. Atomically checkpoints after every finished subtitle segment.
-4. Writes a final `.srt` subtitle file and a timed `.transcript.json` file.
+4. Atomically checkpoints after every finished subtitle segment.
+5. Writes a final `.srt` subtitle file and a timed `.transcript.json` file.
 
 Pressing `Ctrl+C` once requests a pause after the current segment. Re-running
 the same command continues from the last saved segment without re-extracting
@@ -55,6 +56,10 @@ uv run subtitles INPUT OUTPUT_SRT --output-language LANG [options]
 | `--device {cuda,cpu,auto}` | Inference device. Default: `cuda`. |
 | `--compute-type TYPE` | CTranslate2 compute type. Default: `float16` on CUDA, `int8` on CPU, `default` for `auto`. |
 | `--beam-size N` | Whisper beam size. Default: `5`. |
+| `--vad`, `--no-vad` | Enable or disable Silero VAD speech detection. Default: enabled. |
+| `--vad-threshold P` | Silero speech probability threshold from `0` to `1`. Default: `0.5`. |
+| `--vad-min-silence-ms MS` | Silence duration that splits separate speech regions. Default: `2000`. |
+| `--vad-speech-pad-ms MS` | Padding added before and after detected speech. Default: `400`. |
 | `--transcript PATH` | Timed transcript JSON path. Default: next to the SRT as `*.transcript.json`. |
 | `--work-dir DIR` | Directory for cached `audio.wav` and `checkpoint.json`. Default: `<OUTPUT_SRT>.work`. |
 | `--fresh` | Ignore and delete any saved checkpoint for this job and start over. |
@@ -80,6 +85,13 @@ uv run subtitles interview.wav out/interview.srt \
 # Run without a GPU
 uv run subtitles sample.mp4 sample.en.srt --output-language en \
   --device cpu --compute-type int8
+
+# Keep background music/noise out of the transcript by raising the VAD threshold
+uv run subtitles lecture.mp4 lecture.srt --output-language en \
+  --vad-threshold 0.6 --vad-min-silence-ms 1000
+
+# Disable speech detection (for example, to let Whisper see the raw audio)
+uv run subtitles music.mp4 music.srt --output-language en --no-vad
 ```
 
 ## Outputs
@@ -122,6 +134,33 @@ uv run subtitles sample.mp4 sample.en.srt --output-language en \
   Timestamps are in seconds. The SRT and transcript are written atomically;
   work files (`checkpoint.json`, `audio.wav`) are removed after both succeed.
 
+## Speech detection (VAD)
+
+The pipeline uses the Silero VAD model bundled with faster-whisper to find
+speech and skip silence before Whisper runs. This avoids wasted decoding on
+long pauses, reduces hallucinations in silent stretches, and keeps subtitle
+timestamps aligned with the original audio.
+
+- Speech detection is **enabled by default**. Use `--no-vad` to transcribe the
+  raw audio exactly as before.
+- `--vad-threshold` (default `0.5`) controls how confident Silero must be.
+  Higher values reject more background noise; lower values catch quieter
+  speech.
+- `--vad-min-silence-ms` (default `2000`) is the shortest silence that splits
+  two speech regions. Lower values produce more, shorter regions.
+- `--vad-speech-pad-ms` (default `400`) keeps padding around each speech
+  region so word onsets and endings are not clipped.
+- On a fresh run, faster-whisper applies Silero VAD to the whole audio before
+  decoding; final timestamps remain in the original file's time base.
+- On resume, only the audio after the last saved segment is analyzed and
+  filtered again, so completed work is never redone. If no speech remains, the
+  job finishes immediately without loading Whisper.
+- If the whole file contains no detected speech, the SRT and transcript are
+  written with zero segments, a warning is printed, and the command exits `0`.
+
+The first VAD call loads the small Silero ONNX model (a few megabytes, bundled
+with faster-whisper) via `onnxruntime`; nothing extra is downloaded.
+
 ## Pause and resume
 
 1. Start a job normally.
@@ -131,7 +170,9 @@ uv run subtitles sample.mp4 sample.en.srt --output-language en \
    stop; segments already checkpointed remain safe.
 3. Rerun the **same command**. The pipeline validates the saved job, reuses
    `audio.wav` and the saved segments, and continues from the end timestamp of
-   the last saved segment using faster-whisper's `clip_timestamps`.
+   the last saved segment. With VAD enabled (the default), only the remaining
+   audio is decoded and filtered again; with `--no-vad`, faster-whisper's
+   `clip_timestamps` limits decoding to the remaining audio.
 
 Details:
 
@@ -144,8 +185,8 @@ Details:
   - `checkpoint.json` — source fingerprint, options, language, and segments
 - A checkpoint is discarded and the job starts from the beginning (with a
   warning) if the input path, size, or modification time changed, or if the
-  model, input language, output language, or beam size changed. Unreadable
-  checkpoints are also discarded automatically.
+  model, input language, output language, beam size, or any VAD option changed.
+  Unreadable checkpoints are also discarded automatically.
 - `--device` and `--compute-type` may be changed when resuming (for example,
   resume on CPU), since they do not change the intended output.
 - Use `--fresh` to explicitly throw away a paused job and start over.
@@ -194,7 +235,8 @@ uv run ruff check src tests
 The test suite does not download a model: pipeline pause/resume/restart logic is
 covered with a fake Whisper model, SRT/checkpoint/CLI formatting is tested
 directly, and FFmpeg extraction is tested on a tiny generated video when
-`ffmpeg` is available.
+`ffmpeg` is available. VAD is tested with the bundled Silero model on a small
+speech fixture and on generated silence, so no network access is required.
 
 ## Project layout
 
@@ -204,7 +246,8 @@ src/subtitles/
   pipeline.py    orchestration: audio, model, segment loop, pause, resume, finalize
   checkpoint.py  atomic writes, checkpoint load/save, work directory cleanup
   schema.py      Segment, JobOptions, CheckpointState, PipelineConfig
-  media.py       FFmpeg audio extraction and WAV duration
+  media.py       FFmpeg audio extraction, WAV duration, float32 sample loading
+  speech.py      Silero VAD speech-region detection
   srt.py         SRT formatting and JSON transcript rendering
   languages.py   Whisper language-code validation and supported pairs
   pause.py       SIGINT/SIGTERM cooperative pause controller

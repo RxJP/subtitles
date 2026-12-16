@@ -11,7 +11,7 @@ from . import __version__
 from .errors import SubtitleError, ValidationError
 from .languages import normalize_language, validate_language_pair
 from .pause import PauseController
-from .pipeline import PipelineConfig, run_pipeline
+from .pipeline import PipelineConfig, run_pipeline, validate_vad_options
 from .srt import format_srt_timestamp
 
 
@@ -30,7 +30,12 @@ def build_parser() -> argparse.ArgumentParser:
             "Translation:\n"
             "  Whisper transcribes in the spoken language and can translate only\n"
             "  into English. Use --output-language en to translate; for other\n"
-            "  languages, --output-language must match the input language."
+            "  languages, --output-language must match the input language.\n\n"
+            "Speech detection:\n"
+            "  Silero VAD is enabled by default and skips long silences before\n"
+            "  transcription. Use --no-vad to process the raw audio instead, or\n"
+            "  tune --vad-threshold, --vad-min-silence-ms, and\n"
+            "  --vad-speech-pad-ms."
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
@@ -87,6 +92,36 @@ def build_parser() -> argparse.ArgumentParser:
         help="Whisper beam size (default: 5).",
     )
     parser.add_argument(
+        "--vad",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help=(
+            "Detect speech with Silero VAD and skip long silences (default: enabled). "
+            "Use --no-vad to transcribe the raw audio."
+        ),
+    )
+    parser.add_argument(
+        "--vad-threshold",
+        type=float,
+        default=0.5,
+        metavar="P",
+        help="Silero VAD speech probability threshold, 0 to 1 (default: 0.5).",
+    )
+    parser.add_argument(
+        "--vad-min-silence-ms",
+        type=int,
+        default=2000,
+        metavar="MS",
+        help="Silence duration that separates speech regions (default: 2000 ms).",
+    )
+    parser.add_argument(
+        "--vad-speech-pad-ms",
+        type=int,
+        default=400,
+        metavar="MS",
+        help="Padding added around detected speech regions (default: 400 ms).",
+    )
+    parser.add_argument(
         "--transcript",
         type=Path,
         default=None,
@@ -123,6 +158,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             name="input language",
         )
         validate_language_pair(input_language, output_language)
+        validate_vad_options(
+            args.vad_threshold,
+            args.vad_min_silence_ms,
+            args.vad_speech_pad_ms,
+        )
         config = PipelineConfig(
             input_path=args.input,
             output_path=args.output,
@@ -132,6 +172,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             device=args.device,
             compute_type=args.compute_type,
             beam_size=args.beam_size,
+            vad=args.vad,
+            vad_threshold=args.vad_threshold,
+            vad_min_silence_ms=args.vad_min_silence_ms,
+            vad_speech_pad_ms=args.vad_speech_pad_ms,
             work_dir=args.work_dir,
             transcript_path=args.transcript,
             fresh=args.fresh,

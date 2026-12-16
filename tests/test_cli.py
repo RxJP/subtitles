@@ -23,7 +23,91 @@ def test_parser_defaults(tmp_path: Path) -> None:
     assert args.device == "cuda"
     assert args.compute_type is None
     assert args.beam_size == 5
+    assert args.vad is True
+    assert args.vad_threshold == 0.5
+    assert args.vad_min_silence_ms == 2000
+    assert args.vad_speech_pad_ms == 400
     assert args.fresh is False
+
+
+def test_vad_flags_parse(tmp_path: Path) -> None:
+    parser = cli.build_parser()
+    args = parser.parse_args(
+        [
+            str(tmp_path / "in.mp4"),
+            str(tmp_path / "out.srt"),
+            "-l",
+            "en",
+            "--no-vad",
+            "--vad-threshold",
+            "0.7",
+            "--vad-min-silence-ms",
+            "500",
+            "--vad-speech-pad-ms",
+            "100",
+        ]
+    )
+    assert args.vad is False
+    assert args.vad_threshold == 0.7
+    assert args.vad_min_silence_ms == 500
+    assert args.vad_speech_pad_ms == 100
+
+
+@pytest.mark.parametrize(
+    "extra_args",
+    [
+        ["--vad-threshold", "1.5"],
+        ["--vad-min-silence-ms", "-1"],
+        ["--vad-speech-pad-ms", "-1"],
+    ],
+)
+def test_invalid_vad_options_exit_with_usage_error(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str], extra_args: list[str]
+) -> None:
+    with pytest.raises(SystemExit) as excinfo:
+        cli.main([str(tmp_path / "in.mp4"), str(tmp_path / "out.srt"), "-l", "en", *extra_args])
+    assert excinfo.value.code == 2
+    assert "VAD" in capsys.readouterr().err
+
+
+def test_vad_flags_are_forwarded_to_pipeline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from types import SimpleNamespace
+
+    captured: dict[str, object] = {}
+
+    def fake_run(config, *, pause, log):
+        captured["config"] = config
+        return SimpleNamespace(
+            output_path=tmp_path / "out.srt",
+            transcript_path=tmp_path / "out.transcript.json",
+            paused=False,
+            completed=True,
+        )
+
+    monkeypatch.setattr(cli, "run_pipeline", fake_run)
+    code = cli.main(
+        [
+            str(tmp_path / "in.mp4"),
+            str(tmp_path / "out.srt"),
+            "-l",
+            "en",
+            "--no-vad",
+            "--vad-threshold",
+            "0.7",
+            "--vad-min-silence-ms",
+            "500",
+            "--vad-speech-pad-ms",
+            "100",
+        ]
+    )
+    assert code == 0
+    config = captured["config"]
+    assert config.vad is False
+    assert config.vad_threshold == 0.7
+    assert config.vad_min_silence_ms == 500
+    assert config.vad_speech_pad_ms == 100
 
 
 def test_output_language_is_required(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:

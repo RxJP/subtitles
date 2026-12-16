@@ -74,6 +74,55 @@ def test_checkpoint_mismatch_reason() -> None:
     )
 
 
+def test_vad_options_round_trip_and_invalidate_checkpoint(tmp_path: Path) -> None:
+    options = JobOptions(
+        model="large-v3",
+        input_language="es",
+        output_language="en",
+        vad=True,
+        vad_threshold=0.7,
+        vad_min_silence_ms=500,
+        vad_speech_pad_ms=100,
+    )
+    state = make_state(options=options)
+    save_checkpoint(state, tmp_path)
+    loaded = load_checkpoint(tmp_path)
+    assert loaded is not None
+    assert loaded.options == options
+
+    changed_threshold = JobOptions(
+        model="large-v3",
+        input_language="es",
+        output_language="en",
+        vad=True,
+        vad_threshold=0.3,
+        vad_min_silence_ms=500,
+        vad_speech_pad_ms=100,
+    )
+    assert "options changed" in (
+        checkpoint_mismatch_reason(loaded, loaded.source, changed_threshold) or ""
+    )
+
+    disabled = JobOptions(
+        model="large-v3",
+        input_language="es",
+        output_language="en",
+        vad=False,
+        vad_threshold=0.7,
+        vad_min_silence_ms=500,
+        vad_speech_pad_ms=100,
+    )
+    assert "options changed" in (checkpoint_mismatch_reason(loaded, loaded.source, disabled) or "")
+
+
+def test_previous_checkpoint_version_is_rejected(tmp_path: Path) -> None:
+    payload = make_state().to_dict()
+    payload["version"] = 1
+    (tmp_path / CHECKPOINT_FILENAME).write_text(json.dumps(payload), encoding="utf-8")
+    with pytest.raises(CheckpointError, match="unsupported checkpoint version"):
+        load_checkpoint(tmp_path)
+
+
 def test_atomic_write_replaces_existing_file(tmp_path: Path) -> None:
     target = tmp_path / "nested" / "result.txt"
     atomic_write_text(target, "first")

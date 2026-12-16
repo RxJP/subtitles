@@ -27,3 +27,7 @@ class ModelLoadError(SubtitleError):
 
 class TranscriptionError(SubtitleError):
     """Transcription failed; any completed segments remain checkpointed."""
+
+
+class SpeechDetectionError(SubtitleError):
+    """Voice activity detection failed before transcription could start."""
