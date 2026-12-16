@@ -14,4 +14,7 @@ wheels/
 .ruff_cache/
 
 # Local test media (large)
-/sample.mp4
+/sample_videos/
+
+# Uploaded media from the web file picker
+/.subtitles-web-uploads/

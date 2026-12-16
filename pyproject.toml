@@ -8,14 +8,17 @@ authors = [
 ]
 requires-python = ">=3.11"
 dependencies = [
+    "fastapi>=0.168.1",
     "faster-whisper>=1.2.1",
     "numpy>=1.26",
     "nvidia-cublas-cu12>=12.9.3.13",
     "nvidia-cudnn-cu12>=9.29.0.40",
+    "uvicorn[standard]>=0.58.0",
 ]
 
 [project.scripts]
 subtitles = "subtitles.cli:main"
+subtitles-web = "subtitles.web.app:main"
 
 [build-system]
 requires = ["uv_build>=0.11.2,<0.12.0"]
@@ -30,6 +33,7 @@ target-version = "py311"
 
 [dependency-groups]
 dev = [
+    "httpx>=0.29.0",
     "pytest>=9.2.0",
     "ruff>=0.17.7",
 ]

@@ -1,0 +1,417 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="theme-color" content="#fff7ec" />
+    <title>Subtitle Queue</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,600;9..144,700&family=Nunito:wght@400;500;600;700;800&display=swap"
+      rel="stylesheet"
+    />
+    <link rel="stylesheet" href="/static/styles.css" />
+    <script src="/static/app.js" defer></script>
+  </head>
+  <body>
+    <div class="page">
+      <header class="app-header">
+        <a class="brand" href="/" aria-label="Subtitle Queue home">
+          <span class="brand-mark" aria-hidden="true">
+            <svg viewBox="0 0 40 40" fill="none">
+              <rect x="5" y="8" width="30" height="24" rx="7" fill="#fffaf2" stroke="#4a3034" stroke-width="2" />
+              <path d="M11 17h18M11 22h14M11 27h9" stroke="#d96152" stroke-width="2" stroke-linecap="round" />
+            </svg>
+          </span>
+          <span class="brand-copy">
+            <span class="brand-name">Subtitle Queue</span>
+            <span class="brand-sub">faster-whisper · local transcription</span>
+          </span>
+        </a>
+        <div class="header-right">
+          <span class="version-chip" id="versionChip">v0.1.0</span>
+          <div class="status-pill" id="queuePill" data-state="idle">
+            <span class="pulse-dot" aria-hidden="true"></span>
+            <span id="queuePillText">Connecting…</span>
+          </div>
+        </div>
+      </header>
+
+      <section class="summary-strip" aria-label="Queue summary">
+        <div class="summary-card summary-card--peach">
+          <span class="summary-label">Running</span>
+          <strong id="statRunning">0</strong>
+        </div>
+        <div class="summary-card summary-card--butter">
+          <span class="summary-label">Queued</span>
+          <strong id="statQueued">0</strong>
+        </div>
+        <div class="summary-card summary-card--mint">
+          <span class="summary-label">Completed</span>
+          <strong id="statDone">0</strong>
+        </div>
+        <div class="summary-card summary-card--lilac">
+          <span class="summary-label">Failed / canceled</span>
+          <strong id="statFailed">0</strong>
+        </div>
+      </section>
+
+      <main class="workspace">
+        <section class="panel form-panel" aria-labelledby="addTitle">
+          <div class="panel-head">
+            <div>
+              <h2 id="addTitle">Add job</h2>
+              <p class="panel-sub">Working directory: <code id="cwdLabel">…</code></p>
+            </div>
+            <div class="mode-tabs" role="tablist" aria-label="Single job or batch">
+              <button
+                class="mode-tab is-active"
+                type="button"
+                role="tab"
+                id="tabSingle"
+                aria-selected="true"
+                aria-controls="paneSingle"
+                data-mode="single"
+              >
+                Single
+              </button>
+              <button
+                class="mode-tab"
+                type="button"
+                role="tab"
+                id="tabBatch"
+                aria-selected="false"
+                aria-controls="paneBatch"
+                data-mode="batch"
+              >
+                Batch
+              </button>
+            </div>
+          </div>
+
+          <form id="jobForm" novalidate>
+            <div
+              class="mode-pane"
+              id="paneSingle"
+              role="tabpanel"
+              aria-labelledby="tabSingle"
+              data-pane="single"
+            >
+              <div class="field">
+                <label class="field-label" for="inputPath">Input path</label>
+                <input
+                  id="inputPath"
+                  name="input_path"
+                  type="text"
+                  placeholder="sample.mp4 or /videos/episode.mkv"
+                  autocomplete="off"
+                  autocapitalize="off"
+                  spellcheck="false"
+                />
+                <div class="file-row">
+                  <input
+                    class="file-input"
+                    id="inputFile"
+                    type="file"
+                    accept="video/*,audio/*,.mkv,.webm,.m4v,.avi,.mp3,.wav,.m4a,.flac,.ogg,.opus,.aac"
+                    aria-label="Choose input file"
+                  />
+                  <span class="field-hint" id="pickedFileHint" hidden></span>
+                </div>
+              </div>
+              <div class="suggestions" id="suggestions" hidden></div>
+              <label class="field" for="outputPath">
+                <span class="field-label">
+                  Output .srt
+                  <span class="label-hint">optional — defaults to the input name + .srt</span>
+                </span>
+                <input
+                  id="outputPath"
+                  name="output_path"
+                  type="text"
+                  placeholder="auto: sample.srt"
+                  autocomplete="off"
+                  autocapitalize="off"
+                  spellcheck="false"
+                />
+              </label>
+              <div class="language-row">
+                <label class="field" for="inputLanguage">
+                  <span class="field-label">Input language</span>
+                  <span class="select-wrap">
+                    <select id="inputLanguage" name="input_language"></select>
+                  </span>
+                </label>
+                <span class="lang-bridge" aria-hidden="true">→</span>
+                <label class="field" for="outputLanguage">
+                  <span class="field-label">Output language</span>
+                  <span class="select-wrap">
+                    <select id="outputLanguage" name="output_language"></select>
+                  </span>
+                </label>
+              </div>
+              <p class="language-note" id="languageNote"></p>
+            </div>
+
+            <div
+              class="mode-pane"
+              id="paneBatch"
+              role="tabpanel"
+              aria-labelledby="tabBatch"
+              data-pane="batch"
+              hidden
+            >
+              <div class="batch-globals">
+                <div class="global-option">
+                  <label class="checkbox-line" for="globalOutputEnabled">
+                    <input id="globalOutputEnabled" type="checkbox" />
+                    <span>Same output filename</span>
+                  </label>
+                  <div class="inline-control">
+                    <input
+                      id="globalOutputName"
+                      type="text"
+                      value="subtitles"
+                      placeholder="subtitles"
+                      aria-label="Batch output filename base"
+                      disabled
+                      spellcheck="false"
+                    />
+                    <span class="suffix">.srt</span>
+                  </div>
+                  <small class="global-hint">Applied as <code>name-1.srt</code>, <code>name-2.srt</code>, …</small>
+                </div>
+                <div class="global-option">
+                  <label class="checkbox-line" for="globalInputLangEnabled">
+                    <input id="globalInputLangEnabled" type="checkbox" />
+                    <span>Same input language</span>
+                  </label>
+                  <span class="select-wrap">
+                    <select id="globalInputLanguage" aria-label="Batch input language" disabled></select>
+                  </span>
+                </div>
+                <div class="global-option">
+                  <label class="checkbox-line" for="globalOutputLangEnabled">
+                    <input id="globalOutputLangEnabled" type="checkbox" />
+                    <span>Same output language</span>
+                  </label>
+                  <span class="select-wrap">
+                    <select id="globalOutputLanguage" aria-label="Batch output language" disabled></select>
+                  </span>
+                </div>
+              </div>
+
+              <div class="batch-toolbar">
+                <input
+                  class="file-input"
+                  id="batchFiles"
+                  type="file"
+                  multiple
+                  accept="video/*,audio/*,.mkv,.webm,.m4v,.avi,.mp3,.wav,.m4a,.flac,.ogg,.opus,.aac"
+                  aria-label="Add files to batch"
+                />
+                <button class="secondary-btn" id="addBatchRowBtn" type="button">+ Add row</button>
+                <span class="batch-count" id="batchCount">0 rows</span>
+              </div>
+
+              <div class="batch-table-head" aria-hidden="true">
+                <span></span>
+                <span>Input path</span>
+                <span>Output .srt</span>
+                <span>Spoken</span>
+                <span>Subtitles</span>
+                <span></span>
+              </div>
+              <div class="batch-rows" id="batchRows"></div>
+            </div>
+
+            <details class="tuning">
+              <summary>
+                <span class="tuning-arrow" aria-hidden="true">›</span>
+                <span>Tuning</span>
+                <span class="tuning-hint">model, device, compute type, VAD</span>
+              </summary>
+              <div class="tuning-grid">
+                <label class="field" for="model">
+                  <span class="field-label">Whisper model</span>
+                  <input
+                    id="model"
+                    name="model"
+                    type="text"
+                    list="modelList"
+                    value="large-v3"
+                    autocomplete="off"
+                    spellcheck="false"
+                  />
+                  <datalist id="modelList"></datalist>
+                </label>
+                <label class="field" for="device">
+                  <span class="field-label">Device</span>
+                  <span class="select-wrap">
+                    <select id="device" name="device">
+                      <option value="cuda">cuda (GPU)</option>
+                      <option value="cpu">cpu</option>
+                      <option value="auto">auto</option>
+                    </select>
+                  </span>
+                </label>
+                <label class="field" for="computeType">
+                  <span class="field-label">Compute type</span>
+                  <span class="select-wrap">
+                    <select id="computeType" name="compute_type">
+                      <option value="">auto (float16 / int8)</option>
+                      <option value="float16">float16</option>
+                      <option value="int8_float16">int8_float16</option>
+                      <option value="int8">int8</option>
+                      <option value="float32">float32</option>
+                    </select>
+                  </span>
+                </label>
+                <label class="field" for="beamSize">
+                  <span class="field-label">Beam size</span>
+                  <input
+                    id="beamSize"
+                    name="beam_size"
+                    type="number"
+                    min="1"
+                    max="64"
+                    step="1"
+                    value="5"
+                  />
+                </label>
+                <label class="switch-field span-2" for="vad">
+                  <input id="vad" name="vad" type="checkbox" checked />
+                  <span class="switch-ui" aria-hidden="true"></span>
+                  <span class="switch-copy">
+                    <strong>Silero VAD</strong>
+                    <small>Detect speech and skip long silences before transcription</small>
+                  </span>
+                </label>
+                <div class="vad-fields span-2" id="vadFields">
+                  <label class="field" for="vadThreshold">
+                    <span class="field-label">
+                      Speech threshold
+                      <output id="vadThresholdOut">0.50</output>
+                    </span>
+                    <input
+                      id="vadThreshold"
+                      name="vad_threshold"
+                      type="range"
+                      min="0"
+                      max="1"
+                      step="0.05"
+                      value="0.5"
+                    />
+                  </label>
+                  <label class="field" for="vadMinSilence">
+                    <span class="field-label">Min silence (ms)</span>
+                    <input
+                      id="vadMinSilence"
+                      name="vad_min_silence_ms"
+                      type="number"
+                      min="0"
+                      step="100"
+                      value="2000"
+                    />
+                  </label>
+                  <label class="field" for="vadSpeechPad">
+                    <span class="field-label">Speech padding (ms)</span>
+                    <input
+                      id="vadSpeechPad"
+                      name="vad_speech_pad_ms"
+                      type="number"
+                      min="0"
+                      step="50"
+                      value="400"
+                    />
+                  </label>
+                </div>
+              </div>
+            </details>
+
+            <div class="form-error" id="formError" role="alert" hidden></div>
+            <div class="batch-results" id="batchResults" hidden></div>
+
+            <div class="form-footer">
+              <p class="form-footnote">
+                Jobs run one at a time. Pause and resume use saved checkpoints.
+              </p>
+              <button class="primary-btn" id="submitBtn" type="submit">
+                <span id="submitLabel">Add to queue</span>
+              </button>
+            </div>
+          </form>
+        </section>
+
+        <section class="panel queue-panel" aria-labelledby="queueTitle">
+          <div class="panel-head queue-head">
+            <div>
+              <h2 id="queueTitle">Job queue</h2>
+              <p class="panel-sub">Runs sequentially · live progress and outputs</p>
+            </div>
+            <div class="queue-tools">
+              <span class="worker-tag" id="workerTag">connecting…</span>
+              <button class="ghost-btn" id="clearHistoryBtn" type="button" hidden>
+                Clear finished
+              </button>
+            </div>
+          </div>
+
+          <div class="queue-body">
+            <div id="activeJobs" class="job-stack"></div>
+
+            <div class="empty-state" id="emptyState">
+              <h3>No active jobs</h3>
+              <p>
+                Add a file or batch on the left. Progress, saved checkpoints, and output
+                downloads will appear here.
+              </p>
+            </div>
+
+            <div class="history-section" id="historySection" hidden>
+              <div class="section-rule"><span>Finished</span></div>
+              <div id="historyJobs" class="job-stack job-stack--history"></div>
+            </div>
+          </div>
+        </section>
+      </main>
+
+      <footer class="footer">
+        <span>Local server · subtitle generation with faster-whisper</span>
+        <span class="footer-note">In-memory queue · checkpoints persist in work directories</span>
+      </footer>
+    </div>
+
+    <div class="toast-stack" id="toastStack" aria-live="polite" aria-atomic="false"></div>
+
+    <dialog class="preview-dialog" id="previewDialog" aria-labelledby="previewTitle">
+      <div class="preview-sheet">
+        <div class="preview-head">
+          <div>
+            <span class="kicker">SRT preview</span>
+            <h3 id="previewTitle">Subtitle preview</h3>
+            <p class="preview-meta" id="previewMeta"></p>
+          </div>
+          <button class="icon-btn" id="previewClose" type="button" aria-label="Close preview">
+            ✕
+          </button>
+        </div>
+        <div class="preview-body">
+          <pre id="previewText">Loading…</pre>
+        </div>
+        <div class="preview-foot">
+          <a class="secondary-btn" id="previewSrt" href="#" download>Download .srt</a>
+          <a class="secondary-btn" id="previewTranscript" href="#" download>Download .json</a>
+        </div>
+      </div>
+    </dialog>
+
+    <noscript>
+      <div class="noscript-card">
+        Subtitle Queue needs JavaScript to manage jobs. You can also use the
+        <code>subtitles</code> command-line tool.
+      </div>
+    </noscript>
+  </body>
+</html>
